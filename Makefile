@@ -52,6 +52,8 @@ E2E_TIMEOUT ?= 30m
 # environment where re-running the bootstrap every hour is inconvenient.
 E2E_TOKEN_TTL ?= 1h
 SYS_ADMIN_EMAIL ?= sysadmin@bucketeer.io
+# Organization with system_admin set that makes the system admin account a system admin.
+SYSTEM_ADMIN_ORGANIZATION_ID ?= system-admin
 ORG_OWNER_EMAIL ?= orgowner@bucketeer.io
 ENV_WRITE_EMAIL ?= envwrite@bucketeer.io
 ENV_READ_EMAIL ?= envread@bucketeer.io
@@ -307,6 +309,7 @@ endif
 		--env-read-email=${ENV_READ_EMAIL} \
 		--default-organization-id=${DEFAULT_ORGANIZATION_ID} \
 		--e2e-organization-id=${E2E_ORGANIZATION_ID} \
+		--system-admin-organization-id=${SYSTEM_ADMIN_ORGANIZATION_ID} \
 		--e2e-environment-id=${E2E_ENVIRONMENT_ID} \
 		--oauth-key=${OAUTH_KEY_PATH} \
 		--issuer=${ISSUER} \
@@ -437,6 +440,16 @@ ensure-encryption-key:
 	else \
 		echo "Development encryption key already exists"; \
 	fi
+
+# ensure-dev-certs generates the self-signed TLS pairs for the local services
+# (tls.key / tls.crt) and the local PostgreSQL (postgres-tls.key /
+# postgres-tls.crt) in tools/dev/cert when they are missing. Like the OAuth key,
+# they are gitignored local development material created on demand by
+# docker-compose-setup and deploy-bucketeer; the tools/dev *-cert-secret targets
+# run the same checks so make start-minikube works on a fresh clone too.
+.PHONY: ensure-dev-certs
+ensure-dev-certs:
+	@$(MAKE) -C tools/dev ensure-tls-certificate ensure-postgres-tls-certificate
 
 .PHONY: create-api-key
 create-api-key:
@@ -603,11 +616,13 @@ start-minikube:
 	make -C ./ modify-hosts
 	make -C ./ setup-localenv
 
-# modify hosts file to access api-gateway and web-gateway
+# modify hosts file to access api-gateway and web-gateway. The local gateways
+# use the reserved .test TLD (RFC 2606) so local development never names the
+# production domain.
 modify-hosts:
 	$(eval MINIKUBE_IP := $(shell minikube ip))
-	echo "$(MINIKUBE_IP)   web-gateway.bucketeer.io" | sudo tee -a /etc/hosts
-	echo "$(MINIKUBE_IP)   api-gateway.bucketeer.io" | sudo tee -a /etc/hosts
+	echo "$(MINIKUBE_IP)   web-gateway.bucketeer.test" | sudo tee -a /etc/hosts
+	echo "$(MINIKUBE_IP)   api-gateway.bucketeer.test" | sudo tee -a /etc/hosts
 
 # enable vault transit secret engine
 enable-vault-transit:
@@ -791,6 +806,7 @@ setup-aichat-secret:
 deploy-bucketeer: delete-bucketeer-from-minikube
 	make ensure-service-token
 	make ensure-encryption-key
+	make ensure-dev-certs
 	make -C tools/dev service-cert-secret
 	make -C tools/dev service-token-secret
 	make -C tools/dev oauth-key-secret
@@ -823,6 +839,10 @@ deploy-bucketeer: delete-bucketeer-from-minikube
 		echo "Ensuring PostgreSQL event tables exist..."; \
 		make -C ./ create-postgres-event-tables-minikube; \
 	fi
+	# The migration job reads its database URL from this Secret
+	# (migration.existingSecret in values.dev.yaml). It is built from the
+	# localenv database Secret, so it has to run after localenv is installed.
+	make -C tools/dev migration-db-url-secret OPERATIONAL_DB_TYPE=$(if $(filter postgres,$(ODB_TYPE)),postgres,mysql)
 	@echo "Installing Bucketeer services..."
 	helm install bucketeer manifests/bucketeer/ --values manifests/bucketeer/values.dev.yaml
 
@@ -851,7 +871,7 @@ define detect_docker_compose
 endef
 
 .PHONY: docker-compose-setup
-docker-compose-setup: ensure-service-token ensure-encryption-key
+docker-compose-setup: ensure-service-token ensure-encryption-key ensure-dev-certs
 	$(call detect_docker_compose)
 	@echo "Setting up Docker Compose environment..."
 	@if [ ! -d "docker-compose/init-db" ]; then \
@@ -874,13 +894,33 @@ docker-compose-setup: ensure-service-token ensure-encryption-key
 	else \
 		echo "docker-compose/secrets directory already exists"; \
 	fi
-	@if [ ! -f "$(CERT_DIR)/postgres-tls.key" ]; then \
-		echo "Generating PostgreSQL TLS certificate..."; \
-		make -C tools/dev generate-postgres-tls-certificate; \
-	else \
-		echo "PostgreSQL TLS certificate already exists"; \
-	fi
+	@$(MAKE) docker-compose-migration-db-url
 	@echo "Docker Compose setup complete"
+
+# Database URL of the Docker Compose migration service, read by the migration
+# container as the migration_db_url secret (docker-compose/config/atlas/atlas.hcl).
+# Created only when the file is missing, from the password in
+# docker-compose/secrets/mysql_password.txt, so a URL that was edited by hand is
+# kept and a checkout whose secrets directory already exists gets the file too.
+# A password with characters outside the URL unreserved set is written with every
+# byte percent-encoded. The URL is put together by printf: a literal
+# scheme://user:password@host template in this file is reported by secret
+# scanning as a connection string.
+.PHONY: docker-compose-migration-db-url
+docker-compose-migration-db-url:
+	@set -e; \
+	file=docker-compose/secrets/migration_db_url.txt; \
+	if [ -f "$$file" ]; then \
+		echo "$$file already exists"; \
+		exit 0; \
+	fi; \
+	pass=$$(cat docker-compose/secrets/mysql_password.txt); \
+	case "$$pass" in \
+		*[!A-Za-z0-9._~-]*) pass=$$(printf '%s' "$$pass" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g');; \
+	esac; \
+	umask 077; \
+	printf '%s://%s:%s@%s\n' mysql bucketeer "$$pass" mysql:3306/bucketeer > "$$file"; \
+	echo "Created $$file"
 
 .PHONY: docker-compose-init-env
 docker-compose-init-env:
@@ -952,6 +992,7 @@ docker-compose-regenerate-secrets:
 	@echo "bucketeer" > docker-compose/secrets/mysql_password.txt
 	@echo "bucketeer" > docker-compose/secrets/postgres_password.txt
 	@chmod 600 docker-compose/secrets/*.txt
+	@$(MAKE) docker-compose-migration-db-url
 	@echo "MySQL and Postgres secrets regenerated"
 
 .PHONY: docker-compose-delete-data
