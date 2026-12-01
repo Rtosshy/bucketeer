@@ -140,7 +140,10 @@ func loadLiveHoldoutGroup(
 			}
 			group, err = fallback(ctx, epoch)
 			if err != nil {
-				if logger != nil {
+				// Client disconnects are identified by isCallerContextErr, the
+				// same check the rest of the gateway uses before it writes an
+				// error log. The snapshot is still unavailable for this request.
+				if logger != nil && !isCallerContextErr(err) {
 					logger.Error("Failed to read the holdout snapshot from the feature service",
 						zap.Error(err),
 						zap.String("environmentId", environmentID),
@@ -182,6 +185,51 @@ func countHoldoutEvaluation(group *featureproto.HoldoutGroup, sourceID string) {
 		return
 	}
 	holdoutEvaluationsCounter.WithLabelValues(sourceID).Inc()
+}
+
+// sdkHoldoutGroups is the holdout_groups list of a GetFeatureFlags response:
+// the serving group, or nil when nothing is serving. A clearance snapshot and
+// an unavailable snapshot are both "nothing is serving" here. A server SDK
+// evaluates with its own copy, so an unreadable snapshot only means the SDK
+// evaluates without the holdout until the snapshot is back; the request is
+// not failed for it.
+//
+// The group is copied down to what local evaluation reads: the assignment,
+// the revision and the current targets. The name, the description, the goals
+// and the editors' email addresses stay on the server. The cached group is
+// shared between requests and is never modified.
+func sdkHoldoutGroups(group *featureproto.HoldoutGroup) []*featureproto.HoldoutGroup {
+	serving := evaluation.ServingHoldout(group)
+	if serving == nil {
+		return nil
+	}
+	var targets []*featureproto.HoldoutGroupFeature
+	for _, target := range serving.Features {
+		if target == nil || target.RemovedAt != 0 {
+			continue
+		}
+		targets = append(targets, &featureproto.HoldoutGroupFeature{
+			Id:                 target.Id,
+			HoldoutGroupId:     target.HoldoutGroupId,
+			FeatureId:          target.FeatureId,
+			EnvironmentId:      target.EnvironmentId,
+			HoldoutVariationId: target.HoldoutVariationId,
+			AddedAt:            target.AddedAt,
+		})
+	}
+	return []*featureproto.HoldoutGroup{{
+		Id: serving.Id,
+		// The environment ID is part of the HASH bucketing input.
+		EnvironmentId:  serving.EnvironmentId,
+		AssignmentType: serving.AssignmentType,
+		SamplingSeed:   serving.SamplingSeed,
+		BucketStart:    serving.BucketStart,
+		Percentage:     serving.Percentage,
+		SegmentId:      serving.SegmentId,
+		Status:         serving.Status,
+		UpdatedAt:      serving.UpdatedAt,
+		Features:       targets,
+	}}
 }
 
 func (s *gatewayService) liveHoldoutGroup(ctx context.Context, environmentID string) *featureproto.HoldoutGroup {
@@ -260,7 +308,11 @@ func HoldoutServingSnapshot(
 		return nil, err
 	}
 	if len(live.HoldoutGroups) > 0 {
-		return live.HoldoutGroups[0], nil
+		group := live.HoldoutGroups[0]
+		// The feature service adds the last scheduled-transition failure to
+		// the groups it returns. The serving snapshot does not have it.
+		group.LastScheduledTransitionFailure = nil
+		return group, nil
 	}
 	stopped, err := client.ListHoldoutGroups(ctx, &featureproto.ListHoldoutGroupsRequest{
 		EnvironmentId:  environmentID,

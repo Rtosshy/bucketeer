@@ -115,12 +115,12 @@ func createFeatureService(c *gomock.Controller) *FeatureService {
 	env := envclientmock.NewMockClient(c)
 	at.EXPECT().ListProgressiveRollouts(gomock.Any(), gomock.Any()).Return(&autoopsproto.ListProgressiveRolloutsResponse{}, nil).AnyTimes()
 	return &FeatureService{
-		mock.NewMockFeatureLastUsedInfoStorage(c),
 		mock.NewMockFlagTriggerStorage(c),
 		mock.NewMockFeatureStorage(c),
 		mock.NewMockSegmentStorage(c),
 		mock.NewMockSegmentUserStorage(c),
 		mock.NewMockScheduledFlagChangeStorage(c),
+		nil,
 		nil,
 		tagstoragemock.NewMockTagStorage(c),
 		databasemock.NewMockClient(c),
@@ -162,7 +162,6 @@ func createFeatureServiceNew(c *gomock.Controller) *FeatureService {
 	}
 	a.EXPECT().GetAccountV2ByEnvironmentID(gomock.Any(), gomock.Any()).Return(arByEnv, nil).AnyTimes()
 	return &FeatureService{
-		fluiStorage:                mock.NewMockFeatureLastUsedInfoStorage(c),
 		flagTriggerStorage:         mock.NewMockFlagTriggerStorage(c),
 		featureStorage:             mock.NewMockFeatureStorage(c),
 		segmentStorage:             mock.NewMockSegmentStorage(c),
@@ -202,7 +201,6 @@ func createFeatureServiceWithGetAccountByEnvironmentMock(c *gomock.Controller, r
 	}
 	a.EXPECT().GetAccountV2ByEnvironmentID(gomock.Any(), gomock.Any()).Return(ar, nil).AnyTimes()
 	return &FeatureService{
-		fluiStorage:                mock.NewMockFeatureLastUsedInfoStorage(c),
 		flagTriggerStorage:         mock.NewMockFlagTriggerStorage(c),
 		featureStorage:             mock.NewMockFeatureStorage(c),
 		scheduledFlagChangeStorage: mock.NewMockScheduledFlagChangeStorage(c),

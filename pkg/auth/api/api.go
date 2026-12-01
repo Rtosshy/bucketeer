@@ -52,6 +52,7 @@ import (
 type options struct {
 	accessTokenTTL    time.Duration
 	refreshTokenTTL   time.Duration
+	maxSignInAge      time.Duration
 	emailFilter       *regexp.Regexp
 	logger            *zap.Logger
 	isDemoSiteEnabled bool
@@ -65,6 +66,7 @@ type options struct {
 var defaultOptions = options{
 	accessTokenTTL:    10 * time.Minute,
 	refreshTokenTTL:   7 * 24 * time.Hour,
+	maxSignInAge:      30 * 24 * time.Hour,
 	logger:            zap.NewNop(),
 	isDemoSiteEnabled: false,
 }
@@ -80,6 +82,12 @@ func WithAccessTokenTTL(ttl time.Duration) Option {
 func WithRefreshTokenTTL(ttl time.Duration) Option {
 	return func(opts *options) {
 		opts.refreshTokenTTL = ttl
+	}
+}
+
+func WithMaxSignInAge(age time.Duration) Option {
+	return func(opts *options) {
+		opts.maxSignInAge = age
 	}
 }
 
@@ -275,8 +283,7 @@ func (s *authService) ExchangeToken(
 	s.updateUserInfoForOrganizations(ctx, userInfo, organizations)
 
 	// Check if the user has at least one account enabled in any Organization
-	account, err := s.checkAccountStatus(ctx, userInfo.Email, organizations)
-	if err != nil {
+	if _, err := s.checkAccountStatus(ctx, userInfo.Email, organizations); err != nil {
 		s.logger.Error("Failed to check account",
 			zap.Error(err),
 			zap.String("email", userInfo.Email),
@@ -284,10 +291,9 @@ func (s *authService) ExchangeToken(
 		)
 		return nil, err
 	}
-	accountDomain := domain.AccountV2{AccountV2: account.Account}
 	isSystemAdmin := s.hasSystemAdminOrganization(organizations)
 
-	token, err := s.generateToken(ctx, userInfo.Email, accountDomain, isSystemAdmin)
+	token, err := s.generateToken(ctx, userInfo.Email, isSystemAdmin, time.Now())
 	if err != nil {
 		s.logger.Error("Failed to generate token",
 			zap.Error(err),
@@ -325,6 +331,9 @@ func (s *authService) RefreshToken(
 		}
 		return nil, statusUnauthenticated.Err()
 	}
+	if err := s.checkSignInAge(ctx, refreshToken.SignedInAt(), refreshToken.Email); err != nil {
+		return nil, err
+	}
 	organizations, err := s.getOrganizationsByEmail(ctx, refreshToken.Email)
 	if err != nil {
 		s.logger.Error("Failed to get organizations by email",
@@ -336,8 +345,7 @@ func (s *authService) RefreshToken(
 	}
 
 	// Check if the user has at least one account enabled in any Organization
-	account, err := s.checkAccountStatus(ctx, refreshToken.Email, organizations)
-	if err != nil {
+	if _, err := s.checkAccountStatus(ctx, refreshToken.Email, organizations); err != nil {
 		s.logger.Error("Failed to check account",
 			zap.Error(err),
 			zap.String("email", refreshToken.Email),
@@ -345,10 +353,9 @@ func (s *authService) RefreshToken(
 		)
 		return nil, err
 	}
-	accountDomain := domain.AccountV2{AccountV2: account.Account}
 	isSystemAdmin := s.hasSystemAdminOrganization(organizations)
 
-	newToken, err := s.generateToken(ctx, refreshToken.Email, accountDomain, isSystemAdmin)
+	newToken, err := s.generateToken(ctx, refreshToken.Email, isSystemAdmin, refreshToken.SignedInAt())
 	if err != nil {
 		s.logger.Error(
 			"Failed to generate token",
@@ -377,6 +384,9 @@ func (s *authService) SwitchOrganization(
 		)
 		return nil, statusUnauthenticated.Err()
 	}
+	if err := s.checkSignInAge(ctx, accessToken.SignedInAt(), accessToken.Email); err != nil {
+		return nil, err
+	}
 
 	// Get the organizations that the user belongs to
 	organizations, err := s.getOrganizationsByEmail(ctx, accessToken.Email)
@@ -391,7 +401,6 @@ func (s *authService) SwitchOrganization(
 		if err != nil {
 			return nil, err
 		}
-		accountDomain := domain.AccountV2{AccountV2: account.Account}
 		if account.Account.Disabled {
 			s.logger.Error(
 				"The account is disabled",
@@ -399,13 +408,7 @@ func (s *authService) SwitchOrganization(
 				zap.String("organizationID", newOrganizationID),
 			)
 		}
-		accountDomain.OrganizationId = newOrganizationID
-		token, err := s.generateToken(
-			ctx,
-			accessToken.Email,
-			accountDomain,
-			isSystemAdmin,
-		)
+		token, err := s.generateToken(ctx, accessToken.Email, isSystemAdmin, accessToken.SignedInAt())
 		if err != nil {
 			return nil, err
 		}
@@ -426,7 +429,6 @@ func (s *authService) SwitchOrganization(
 		)
 		return nil, api.NewGRPCStatus(err).Err()
 	}
-	accountDomain := domain.AccountV2{AccountV2: account.Account}
 	if account.Account.Disabled {
 		s.logger.Error(
 			"The account is disabled",
@@ -436,13 +438,7 @@ func (s *authService) SwitchOrganization(
 		return nil, statusUnauthenticated.Err()
 	}
 
-	// Generate new tokens with the new organization ID
-	newToken, err := s.generateToken(
-		ctx,
-		accessToken.Email,
-		accountDomain,
-		isSystemAdmin,
-	)
+	newToken, err := s.generateToken(ctx, accessToken.Email, isSystemAdmin, accessToken.SignedInAt())
 	if err != nil {
 		return nil, err
 	}
@@ -633,8 +629,8 @@ func (s *authService) downloadAvatar(ctx context.Context, url string) ([]byte, e
 func (s *authService) generateToken(
 	ctx context.Context,
 	userEmail string,
-	accountDomain domain.AccountV2,
 	isSystemAdmin bool,
+	authTime time.Time,
 ) (*authproto.Token, error) {
 	if err := s.checkEmail(userEmail); err != nil {
 		s.logger.Error(
@@ -644,20 +640,17 @@ func (s *authService) generateToken(
 		return nil, err
 	}
 
-	// Use the account's organization ID
-	organizationID := accountDomain.OrganizationId
-
 	// Create access token
 	timeNow := time.Now()
 	accessToken := &token.AccessToken{
-		Issuer:         s.issuer,
-		Audience:       s.audience,
-		Expiry:         timeNow.Add(s.opts.accessTokenTTL),
-		IssuedAt:       timeNow,
-		Email:          userEmail,
-		OrganizationID: organizationID,
-		Name:           accountDomain.GetAccountFullName(),
-		IsSystemAdmin:  isSystemAdmin,
+		Issuer:        s.issuer,
+		Subject:       userEmail,
+		Audience:      s.audience,
+		Expiry:        timeNow.Add(s.opts.accessTokenTTL),
+		IssuedAt:      timeNow,
+		Email:         userEmail,
+		AuthTime:      authTime,
+		IsSystemAdmin: isSystemAdmin,
 	}
 
 	signedAccessToken, err := s.signer.SignAccessToken(accessToken)
@@ -671,10 +664,10 @@ func (s *authService) generateToken(
 
 	// Create refresh token
 	refreshToken := &token.RefreshToken{
-		Email:          userEmail,
-		OrganizationID: organizationID,
-		Expiry:         timeNow.Add(s.opts.refreshTokenTTL),
-		IssuedAt:       timeNow,
+		Email:    userEmail,
+		Expiry:   timeNow.Add(s.opts.refreshTokenTTL),
+		IssuedAt: timeNow,
+		AuthTime: authTime,
 	}
 
 	signedRefreshToken, err := s.signer.SignRefreshToken(refreshToken)
@@ -692,6 +685,19 @@ func (s *authService) generateToken(
 		TokenType:    "Bearer",
 		Expiry:       timeNow.Add(s.opts.accessTokenTTL).Unix(),
 	}, nil
+}
+
+func (s *authService) checkSignInAge(ctx context.Context, signedInAt time.Time, email string) error {
+	if time.Since(signedInAt) <= s.opts.maxSignInAge {
+		return nil
+	}
+	s.logger.Info("Sign-in is older than the maximum sign-in age",
+		log.FieldsFromIncomingContext(ctx).AddFields(
+			zap.String("email", email),
+			zap.Time("signedInAt", signedInAt),
+		)...,
+	)
+	return statusUnauthenticated.Err()
 }
 
 func (s *authService) checkEmail(email string) error {

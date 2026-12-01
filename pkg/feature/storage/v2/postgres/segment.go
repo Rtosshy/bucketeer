@@ -330,8 +330,8 @@ func (s *segmentStorage) ListSegments(
 	return segments, nextOffset, totalCount, featureIDsMap, nil
 }
 
-func (s *segmentStorage) DeleteSegment(ctx context.Context, id string) error {
-	result, err := s.qe.ExecContext(ctx, deleteSegmentSQLQuery, id)
+func (s *segmentStorage) DeleteSegment(ctx context.Context, id, environmentId string) error {
+	result, err := s.qe.ExecContext(ctx, deleteSegmentSQLQuery, id, environmentId)
 	if err != nil {
 		return err
 	}
@@ -348,7 +348,13 @@ func (s *segmentStorage) DeleteSegment(ctx context.Context, id string) error {
 func (s *segmentStorage) ListAllInUseSegments(
 	ctx context.Context,
 ) ([]*v2fs.InUseSegment, error) {
-	rows, err := s.qe.QueryContext(ctx, selectAllInUseSegmentsSQLQuery)
+	rows, err := s.qe.QueryContext(
+		ctx,
+		selectAllInUseSegmentsSQLQuery,
+		int32(proto.HoldoutGroup_WAITING),
+		int32(proto.HoldoutGroup_RUNNING),
+		int32(proto.HoldoutGroup_ANALYSIS),
+	)
 	if err != nil {
 		return nil, err
 	}
